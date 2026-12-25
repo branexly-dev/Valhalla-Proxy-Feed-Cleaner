@@ -1,0 +1,55 @@
+name: Build Public Proxy Candidate Bundle
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: public-feed-clean
+  cancel-in-progress: false
+
+jobs:
+  clean-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch, normalize, deduplicate, and filter public proxy lists
+        run: python3 clean.py --feeds feeds.txt --out-dir dist --workers 24
+
+      - name: Verify bundle integrity
+        run: |
+          python3 - <<'PY'
+          import gzip, hashlib, json
+          from pathlib import Path
+          m = json.loads(Path("dist/manifest.json").read_text(encoding="utf-8"))
+          b = Path("dist/candidates.txt.gz").read_bytes()
+          assert hashlib.sha256(b).hexdigest() == m["sha256"], "SHA-256 mismatch"
+          lines = gzip.decompress(b).decode("utf-8").splitlines()
+          assert len(lines) == m["unique_count"] and len(lines) >= 1000, f"Unexpected count: {len(lines)}"
+          print(f"Verified {len(lines):,} candidates ({len(b):,} bytes gz, sha256={m['sha256'][:16]}...)")
+          PY
+
+      - name: Publish rolling latest release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/candidates.txt.gz dist/manifest.json --clobber
+            gh release edit latest --title "Latest Candidate Bundle" --notes-file dist/manifest.json
+          else
+            gh release create latest dist/candidates.txt.gz dist/manifest.json \
+              --title "Latest Candidate Bundle" \
+              --notes-file dist/manifest.json
+          fi
