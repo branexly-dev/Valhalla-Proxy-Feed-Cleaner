@@ -318,11 +318,6 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
     # GeoNode public JSON API pages (20 pages newest first — avoids GeoNode 429 rate-limit storm)
     for page in range(1, 21):
         tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"))
-    # CheckerProxy daily archives (last 7 days UTC)
-    today = datetime.now(timezone.utc).date()
-    for offset in range(7):
-        day = (today - timedelta(days=offset)).isoformat()
-        tasks.append(("mixed", f"https://checkerproxy.net/api/archive/{day}"))
     # ProxyScrape v4 global (single call covers all countries without 429 rate-limiting)
     base_v4 = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json"
     tasks.append(("mixed", base_v4))
