@@ -299,7 +299,7 @@ def _extract_json_or_text_lines(raw_bytes: bytes, url: str) -> list[str]:
     return text.splitlines()
 
 
-def fetch_feed(proto: str, url: str) -> tuple[bool, int, list[tuple[str, int, int, str, bool]]]:
+def fetch_feed(proto: str, url: str) -> tuple[bool, int, str, list[tuple[str, int, int, str, bool]]]:
     try:
         raw = _http_get_bytes(url, timeout=12.0, max_bytes=16 * 1024 * 1024)
         lines = _extract_json_or_text_lines(raw, url)
@@ -308,38 +308,31 @@ def fetch_feed(proto: str, url: str) -> tuple[bool, int, list[tuple[str, int, in
             row = normalize_line(ln, default_proto=proto)
             if row is not None:
                 parsed.append(row)
-        return True, len(lines), parsed
-    except Exception:
-        return False, 0, []
+        return True, len(lines), ("ok" if len(lines) > 0 else "empty"), parsed
+    except Exception as exc:
+        return False, 0, type(exc).__name__, []
 
 
 def build_extra_api_tasks() -> list[tuple[str, str]]:
     tasks: list[tuple[str, str]] = []
-    # GeoNode public JSON API pages (100 pages, newest first — zero truncation)
-    for page in range(1, 101):
+    # GeoNode public JSON API pages (20 pages newest first — avoids GeoNode 429 rate-limit storm)
+    for page in range(1, 21):
         tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"))
     # CheckerProxy daily archives (last 7 days UTC)
     today = datetime.now(timezone.utc).date()
     for offset in range(7):
         day = (today - timedelta(days=offset)).isoformat()
         tasks.append(("mixed", f"https://checkerproxy.net/api/archive/{day}"))
-    # ProxyScrape v4 global + ALL sharded countries (breaks ID skew)
+    # ProxyScrape v4 global (single call covers all countries without 429 rate-limiting)
     base_v4 = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json"
     tasks.append(("mixed", base_v4))
-    for cc in SHARD_COUNTRIES:
-        tasks.append(("mixed", f"{base_v4}&country={cc}"))
-    # ProxyScrape v2 country x protocol shards
-    for cc in SHARD_COUNTRIES:
-        for proto in ("http", "socks5", "socks4"):
-            tasks.append((proto, f"https://api.proxyscrape.com/v2/?request=displayproxies&protocol={proto}&timeout=10000&country={cc}&ssl=all&anonymity=all"))
-    # VMHeaven + Proxifly country directories
+    # VMHeaven + Proxifly country directories (GitHub raw — no API rate-limit)
     for cc in SHARD_COUNTRIES:
         for proto in ("http", "socks5", "socks4"):
             tasks.append((proto, f"https://raw.githubusercontent.com/vmheaven/VMHeaven.io-Free-Proxy-List/refs/heads/main/Country/{cc}/{proto}.txt"))
         tasks.append(("mixed", f"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/{cc}/data.txt"))
-    # GeoNode + HProxy expanded non-ID country shards
+    # HProxy expanded non-ID country shards (capped safely vs API limits)
     for cc in TOP_24_COUNTRIES:
-        tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&filterByCountry={cc}&sort_by=lastChecked&sort_type=desc"))
         tasks.append(("mixed", f"https://hproxy.com/api/proxy-list?format=txt&country={cc}&limit=5000"))
     return tasks
 
@@ -417,20 +410,22 @@ def main() -> int:
     # Keyed by (ip_int, port) -> (priority_rank, explicit_flag, proto, ip_str)
     dedup: dict[tuple[int, int], tuple[int, int, str, str]] = {}
 
-    def _fetch_tagged(item: tuple[str, str]) -> tuple[str, bool, int, list[tuple[str, int, int, str, bool]]]:
+    def _fetch_tagged(item: tuple[str, str]) -> tuple[str, bool, int, str, list[tuple[str, int, int, str, bool]]]:
         pr, u = item
-        ok, n_raw, rows = fetch_feed(pr, u)
-        return u, ok, n_raw, rows
+        ok, n_raw, reason, rows = fetch_feed(pr, u)
+        return u, ok, n_raw, reason, rows
 
+    fail_reasons: dict[str, str] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, min(64, args.workers))) as ex:
         futs = [ex.submit(_fetch_tagged, it) for it in tasks]
         for fut in concurrent.futures.as_completed(futs):
-            u, ok, n_raw, rows = fut.result()
+            u, ok, n_raw, reason, rows = fut.result()
             if ok and n_raw > 0:
                 sources_ok += 1
             else:
                 sources_failed += 1
                 dead_urls.append(u)
+                fail_reasons[u] = reason
             raw_lines += n_raw
             for ip, ip_int, port, proto, explicit in rows:
                 if port in NON_PROXY_ADMIN_PORTS:
@@ -492,7 +487,15 @@ def main() -> int:
     }
     (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (args.out_dir / "source_stats.json").write_text(
-        json.dumps({"generated_at": manifest["generated_at"], "dead_count": len(dead_urls), "dead_urls": sorted(dead_urls)[:250]}, indent=2) + "\n",
+        json.dumps(
+            {
+                "generated_at": manifest["generated_at"],
+                "dead_count": len(dead_urls),
+                "dead_urls": sorted(dead_urls)[:500],
+                "reasons": {u: fail_reasons.get(u, "unknown") for u in sorted(dead_urls)[:500]},
+            },
+            indent=2,
+        ) + "\n",
         encoding="utf-8",
     )
     print(json.dumps(manifest, indent=2), flush=True)
