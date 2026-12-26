@@ -1,0 +1,43 @@
+name: Build Public IP Prefix DB Snapshot
+
+on:
+  schedule:
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipdb-snapshot
+  cancel-in-progress: true
+
+jobs:
+  compile-ipdb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compile public IP/ASN/DC/VPN prefix snapshot
+        run: python3 build_ipdb.py --out-dir dist_ipdb
+
+      - name: Publish rolling ipdb-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view ipdb-latest >/dev/null 2>&1; then
+            gh release upload ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json --clobber
+            gh release edit ipdb-latest --notes-file dist_ipdb/ipdb_manifest.json
+          else
+            gh release create ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json \
+              --title "Latest Pre-Compiled Public IP/ASN Prefix Snapshot" \
+              --notes-file dist_ipdb/ipdb_manifest.json
+          fi

@@ -315,12 +315,21 @@ def fetch_feed(proto: str, url: str) -> tuple[bool, int, str, list[tuple[str, in
 
 def build_extra_api_tasks() -> list[tuple[str, str]]:
     tasks: list[tuple[str, str]] = []
-    # GeoNode public JSON API pages (20 pages newest first — avoids GeoNode 429 rate-limit storm)
-    for page in range(1, 21):
-        tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"))
     # ProxyScrape v4 global (single call covers all countries without 429 rate-limiting)
     base_v4 = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json"
     tasks.append(("mixed", base_v4))
+    # Extra zero-auth public regional & protocol tables (non-ID diversity boost)
+    for proto, url in (
+        ("http", "https://free-proxy-list.net/"),
+        ("http", "https://www.sslproxies.org/"),
+        ("http", "https://www.us-proxy.org/"),
+        ("socks4", "https://www.socks-proxy.net/"),
+        ("http", "https://www.proxy-list.download/api/v1/get?type=http"),
+        ("http", "https://www.proxy-list.download/api/v1/get?type=https"),
+        ("socks4", "https://www.proxy-list.download/api/v1/get?type=socks4"),
+        ("socks5", "https://www.proxy-list.download/api/v1/get?type=socks5"),
+    ):
+        tasks.append((proto, url))
     # VMHeaven + Proxifly country directories (GitHub raw — no API rate-limit)
     for cc in SHARD_COUNTRIES:
         for proto in ("http", "socks5", "socks4"):
@@ -330,6 +339,37 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
     for cc in TOP_24_COUNTRIES:
         tasks.append(("mixed", f"https://hproxy.com/api/proxy-list?format=txt&country={cc}&limit=5000"))
     return tasks
+
+
+def fetch_geonode_polite(max_pages: int = 40) -> tuple[int, int, list[tuple[str, int, int, str, bool]]]:
+    """Fetch up to `max_pages` of GeoNode sequentially with gentle pacing & immediate 429 stop-early.
+
+    Recovers 2x more fresh GeoNode candidates than static 20-page bursts without tripping HTTP 429 storms.
+    """
+    import time as _t_gn
+    ok_p = 0
+    fail_p = 0
+    rows: list[tuple[str, int, int, str, bool]] = []
+    for page in range(1, max(1, int(max_pages)) + 1):
+        url = f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"
+        try:
+            raw = _http_get_bytes(url, timeout=12.0, max_bytes=8 * 1024 * 1024)
+            lines = _extract_json_or_text_lines(raw, url)
+            if not lines:
+                break
+            ok_p += 1
+            for ln in lines:
+                r = normalize_line(ln, default_proto="mixed")
+                if r is not None:
+                    rows.append(r)
+            _t_gn.sleep(0.22)
+        except Exception as exc:
+            if "429" in str(exc):
+                break
+            fail_p += 1
+            if fail_p >= 3:
+                break
+    return ok_p, fail_p, rows
 
 
 def _load_prev_bundle_keys(prev_url: str) -> set[tuple[int, int]]:
@@ -434,6 +474,25 @@ def main() -> int:
                 prev = dedup.get(k)
                 if prev is None or (rank[0], rank[1]) > (prev[1], prev[0]):
                     dedup[k] = (rank[1], rank[0], proto, ip)
+
+    if not args.skip_extra_apis and args.limit_feeds == 0:
+        gn_ok, gn_fail, gn_rows = fetch_geonode_polite(40)
+        sources_ok += gn_ok
+        sources_failed += gn_fail
+        raw_lines += len(gn_rows)
+        for ip, ip_int, port, proto, explicit in gn_rows:
+            if port in NON_PROXY_ADMIN_PORTS:
+                admin_port_dropped += 1
+                continue
+            if _is_in_intervals(ip_int, starts, ends):
+                dc_dropped += 1
+                continue
+            k = (ip_int, port)
+            rank = (1 if explicit else 0, _PROTO_PRIO.get(proto, 0))
+            prev = dedup.get(k)
+            if prev is None or (rank[0], rank[1]) > (prev[1], prev[0]):
+                dedup[k] = (rank[1], rank[0], proto, ip)
+        print(f"[geonode] polite 40p fetch: ok={gn_ok} fail={gn_fail} rows={len(gn_rows):,}", flush=True)
 
     # Fresh-first delta ordering: newly discovered entries go straight to the top
     # (interleaved by /16 so one block never dominates), followed by returning entries.
