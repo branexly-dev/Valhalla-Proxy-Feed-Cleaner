@@ -2,7 +2,7 @@ name: Build Public Proxy Candidate Bundle
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
           python-version: "3.12"
 
       - name: Fetch, normalize, deduplicate, and filter public proxy lists
-        run: python3 clean.py --feeds feeds.txt --out-dir dist --workers 24
+        run: python3 clean.py --feeds feeds.txt --out-dir dist --workers 48 --prev-bundle-url "https://github.com/${{ github.repository }}/releases/download/latest/candidates.txt.gz"
 
       - name: Verify bundle integrity
         run: |
@@ -46,10 +46,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest dist/candidates.txt.gz dist/manifest.json --clobber
+            gh release upload latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json --clobber
             gh release edit latest --title "Latest Candidate Bundle" --notes-file dist/manifest.json
           else
-            gh release create latest dist/candidates.txt.gz dist/manifest.json \
+            gh release create latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json \
               --title "Latest Candidate Bundle" \
               --notes-file dist/manifest.json
           fi

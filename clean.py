@@ -41,20 +41,24 @@ NON_PROXY_ADMIN_PORTS: frozenset[int] = frozenset({
     9300, 11211, 27017, 27018,
 })
 
-# Top countries for public directory API sharding (avoiding single-country dominance).
+# Top countries for public directory API sharding (broad global balance — breaks single-country skew).
 SHARD_COUNTRIES: tuple[str, ...] = (
     "US", "BR", "IN", "ID", "VN", "RU", "TR", "MX", "TH", "PH",
     "AR", "CO", "PL", "UA", "BD", "PK", "EG", "ZA", "CL", "PE",
     "EC", "VE", "MY", "KZ", "RO", "CZ", "HU", "BG", "RS", "GR",
     "IT", "ES", "PT", "GB", "FR", "DE", "CA", "KR", "JP", "TW",
+    "NL", "SE", "CH", "AT", "BE", "IE", "AU", "NZ", "KE", "NG",
+    "GH", "MA", "DO", "CR", "PA", "GT", "UY", "PY", "BO", "SV",
 )
 
 TOP_24_COUNTRIES: tuple[str, ...] = (
-    "BR", "IN", "ID", "VN", "US", "TR", "MX", "TH", "PH", "AR", "CO", "PK",
-    "BD", "RU", "UA", "ZA", "EG", "CL", "PE", "PL", "RO", "IT", "ES", "KR",
+    "US", "GB", "DE", "FR", "CA", "NL", "BR", "MX", "CO", "AR",
+    "CL", "PE", "TR", "ES", "IT", "PT", "PL", "RO", "IN", "PH",
+    "TH", "KR", "JP", "ZA", "KE", "NG", "EG", "BD", "PK", "DO",
+    "ID", "VN",
 )
 
-# Public authoritative cloud/datacenter IP range feeds (no credentials required).
+# Public authoritative cloud/datacenter/hosting/VPN IPv4 range feeds (zero credentials required).
 CLOUD_CIDR_SOURCES: tuple[tuple[str, str], ...] = (
     ("aws", "https://ip-ranges.amazonaws.com/ip-ranges.json"),
     ("gcp", "https://www.gstatic.com/ipranges/cloud.json"),
@@ -62,6 +66,11 @@ CLOUD_CIDR_SOURCES: tuple[tuple[str, str], ...] = (
     ("cloudflare", "https://www.cloudflare.com/ips-v4"),
     ("fastly", "https://api.fastly.com/public-ip-list"),
     ("google_bot", "https://developers.google.com/static/search/apis/ipranges/googlebot.json"),
+    ("digitalocean", "https://www.digitalocean.com/geo/google.csv"),
+    ("linode", "https://geoip.linode.com/"),
+    ("x4bnet_dc", "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt"),
+    ("x4bnet_vpn", "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt"),
+    ("jhassine_dc", "https://raw.githubusercontent.com/jhassine/server-ip-addresses/master/data/datacenters.txt"),
 )
 
 _IP_PORT_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})[:\s]+(\d{2,5})")
@@ -130,6 +139,21 @@ def load_cloud_cidr_ranges() -> tuple[list[int], list[int], int]:
                 for p in json.loads(body).get("addresses", []):
                     if p and "." in str(p):
                         raw_prefixes.append(str(p))
+                        found += 1
+            elif name in ("digitalocean", "linode"):
+                for ln in body.splitlines():
+                    s = ln.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    p = s.split(",", 1)[0].strip()
+                    if p and "." in p and "/" in p and ":" not in p:
+                        raw_prefixes.append(p)
+                        found += 1
+            elif name in ("x4bnet_dc", "x4bnet_vpn", "jhassine_dc"):
+                for ln in body.splitlines():
+                    s = ln.strip().split("#", 1)[0].strip()
+                    if s and "." in s and "/" in s and ":" not in s:
+                        raw_prefixes.append(s)
                         found += 1
             if found > 0:
                 loaded_sources += 1
@@ -291,18 +315,18 @@ def fetch_feed(proto: str, url: str) -> tuple[bool, int, list[tuple[str, int, in
 
 def build_extra_api_tasks() -> list[tuple[str, str]]:
     tasks: list[tuple[str, str]] = []
-    # GeoNode public JSON API pages (last checked newest first)
-    for page in range(1, 31):
+    # GeoNode public JSON API pages (100 pages, newest first — zero truncation)
+    for page in range(1, 101):
         tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"))
-    # CheckerProxy daily archives (today + yesterday UTC)
+    # CheckerProxy daily archives (last 7 days UTC)
     today = datetime.now(timezone.utc).date()
-    for offset in (0, 1):
+    for offset in range(7):
         day = (today - timedelta(days=offset)).isoformat()
         tasks.append(("mixed", f"https://checkerproxy.net/api/archive/{day}"))
-    # ProxyScrape v4 global + country shards
+    # ProxyScrape v4 global + ALL sharded countries (breaks ID skew)
     base_v4 = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json"
     tasks.append(("mixed", base_v4))
-    for cc in SHARD_COUNTRIES[:20]:
+    for cc in SHARD_COUNTRIES:
         tasks.append(("mixed", f"{base_v4}&country={cc}"))
     # ProxyScrape v2 country x protocol shards
     for cc in SHARD_COUNTRIES:
@@ -313,18 +337,59 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
         for proto in ("http", "socks5", "socks4"):
             tasks.append((proto, f"https://raw.githubusercontent.com/vmheaven/VMHeaven.io-Free-Proxy-List/refs/heads/main/Country/{cc}/{proto}.txt"))
         tasks.append(("mixed", f"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/{cc}/data.txt"))
-    # GeoNode + HProxy top-24 country shards
+    # GeoNode + HProxy expanded non-ID country shards
     for cc in TOP_24_COUNTRIES:
         tasks.append(("mixed", f"https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&filterByCountry={cc}&sort_by=lastChecked&sort_type=desc"))
         tasks.append(("mixed", f"https://hproxy.com/api/proxy-list?format=txt&country={cc}&limit=5000"))
     return tasks
 
 
+def _load_prev_bundle_keys(prev_url: str) -> set[tuple[int, int]]:
+    if not prev_url:
+        return set()
+    prev_keys: set[tuple[int, int]] = set()
+    try:
+        raw_gz = _http_get_bytes(prev_url, timeout=20.0, max_bytes=32 * 1024 * 1024)
+        txt = gzip.decompress(raw_gz).decode("utf-8", errors="ignore")
+        for ln in txt.splitlines():
+            row = normalize_line(ln)
+            if row is not None:
+                prev_keys.add((row[1], row[2]))
+        print(f"[delta] loaded {len(prev_keys):,} previous keys for fresh-first sorting", flush=True)
+    except Exception as exc:
+        print(f"[delta] previous bundle unavailable ({type(exc).__name__}); using standard order", flush=True)
+    return prev_keys
+
+
+def _interleave_by_slash16(items: list[tuple[int, int, str, str]]) -> list[str]:
+    """Round-robin across /16 prefixes so one subnet never monopolizes the top of the bundle."""
+    buckets: dict[int, list[tuple[int, str, str]]] = {}
+    for ip_int, port, proto, ip_s in sorted(items):
+        buckets.setdefault(ip_int >> 16, []).append((port, proto, ip_s))
+    keys = sorted(buckets.keys())
+    idxs = {k: 0 for k in keys}
+    out: list[str] = []
+    while True:
+        added = False
+        for k in keys:
+            i = idxs[k]
+            b = buckets[k]
+            if i < len(b):
+                port, proto, ip_s = b[i]
+                out.append(f"{proto}://{ip_s}:{port}")
+                idxs[k] = i + 1
+                added = True
+        if not added:
+            break
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build deduplicated public proxy candidate bundle")
     ap.add_argument("--feeds", type=Path, default=Path("feeds.txt"))
     ap.add_argument("--out-dir", type=Path, default=Path("dist"))
-    ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument("--workers", type=int, default=48)
+    ap.add_argument("--prev-bundle-url", default="")
     ap.add_argument("--skip-extra-apis", action="store_true")
     ap.add_argument("--skip-cidrs", action="store_true")
     ap.add_argument("--limit-feeds", type=int, default=0)
@@ -341,23 +406,31 @@ def main() -> int:
         tasks = tasks[: args.limit_feeds]
 
     starts, ends, cidr_sources_ok = ([], [], 0) if args.skip_cidrs else load_cloud_cidr_ranges()
+    prev_keys = _load_prev_bundle_keys(str(args.prev_bundle_url or "").strip())
 
     raw_lines = 0
     sources_ok = 0
     sources_failed = 0
+    dead_urls: list[str] = []
     admin_port_dropped = 0
     dc_dropped = 0
     # Keyed by (ip_int, port) -> (priority_rank, explicit_flag, proto, ip_str)
     dedup: dict[tuple[int, int], tuple[int, int, str, str]] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, min(48, args.workers))) as ex:
-        futs = [ex.submit(fetch_feed, pr, u) for pr, u in tasks]
+    def _fetch_tagged(item: tuple[str, str]) -> tuple[str, bool, int, list[tuple[str, int, int, str, bool]]]:
+        pr, u = item
+        ok, n_raw, rows = fetch_feed(pr, u)
+        return u, ok, n_raw, rows
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, min(64, args.workers))) as ex:
+        futs = [ex.submit(_fetch_tagged, it) for it in tasks]
         for fut in concurrent.futures.as_completed(futs):
-            ok, n_raw, rows = fut.result()
-            if ok:
+            u, ok, n_raw, rows = fut.result()
+            if ok and n_raw > 0:
                 sources_ok += 1
             else:
                 sources_failed += 1
+                dead_urls.append(u)
             raw_lines += n_raw
             for ip, ip_int, port, proto, explicit in rows:
                 if port in NON_PROXY_ADMIN_PORTS:
@@ -372,11 +445,27 @@ def main() -> int:
                 if prev is None or (rank[0], rank[1]) > (prev[1], prev[0]):
                     dedup[k] = (rank[1], rank[0], proto, ip)
 
-    # Sort deterministically by IP/port so gzip compression stays optimal & reproducible.
-    ordered_lines = [
-        f"{proto}://{ip}:{port}"
-        for (_ip_int, port), (_p, _e, proto, ip) in sorted(dedup.items())
-    ]
+    # Fresh-first delta ordering: newly discovered entries go straight to the top
+    # (interleaved by /16 so one block never dominates), followed by returning entries.
+    if prev_keys:
+        new_items: list[tuple[int, int, str, str]] = []
+        old_items: list[tuple[int, int, str, str]] = []
+        for (ip_int, port), (_p, _e, proto, ip_s) in dedup.items():
+            if (ip_int, port) not in prev_keys:
+                new_items.append((ip_int, port, proto, ip_s))
+            else:
+                old_items.append((ip_int, port, proto, ip_s))
+        ordered_lines = _interleave_by_slash16(new_items) + [
+            f"{proto}://{ip_s}:{port}"
+            for (_ip_int, port, proto, ip_s) in sorted(old_items)
+        ]
+        new_since_last = len(new_items)
+    else:
+        ordered_lines = [
+            f"{proto}://{ip}:{port}"
+            for (_ip_int, port), (_p, _e, proto, ip) in sorted(dedup.items())
+        ]
+        new_since_last = len(ordered_lines)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = args.out_dir / "candidates.txt.gz"
@@ -386,10 +475,11 @@ def main() -> int:
 
     sha256_gz = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
     manifest = {
-        "schema": "public-proxy-feed-cleaner.v1",
+        "schema": "public-proxy-feed-cleaner.v2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "raw_lines": raw_lines,
         "unique_count": len(ordered_lines),
+        "new_since_last_run": new_since_last,
         "admin_port_dropped": admin_port_dropped,
         "cloud_dc_dropped": dc_dropped,
         "cloud_cidr_sources_ok": cidr_sources_ok,
@@ -401,6 +491,10 @@ def main() -> int:
         "sha256": sha256_gz,
     }
     (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (args.out_dir / "source_stats.json").write_text(
+        json.dumps({"generated_at": manifest["generated_at"], "dead_count": len(dead_urls), "dead_urls": sorted(dead_urls)[:250]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
     print(json.dumps(manifest, indent=2), flush=True)
     return 0 if ordered_lines else 1
 
