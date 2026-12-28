@@ -313,6 +313,37 @@ def fetch_feed(proto: str, url: str) -> tuple[bool, int, str, list[tuple[str, in
         return False, 0, type(exc).__name__, []
 
 
+_VMHEAVEN_EMPTY_SHARDS: frozenset[tuple[str, str]] = frozenset({
+    ("AU", "socks4"),
+    ("BE", "socks4"),
+    ("BE", "socks5"),
+    ("BO", "socks5"),
+    ("CH", "socks4"),
+    ("CR", "socks5"),
+    ("DO", "socks5"),
+    ("EC", "socks5"),
+    ("EG", "socks4"),
+    ("EG", "socks5"),
+    ("GH", "socks4"),
+    ("GH", "socks5"),
+    ("GR", "socks5"),
+    ("GT", "socks5"),
+    ("IE", "socks4"),
+    ("IE", "socks5"),
+    ("MA", "http"),
+    ("MA", "socks4"),
+    ("MA", "socks5"),
+    ("NZ", "socks4"),
+    ("PE", "socks5"),
+    ("PT", "socks5"),
+    ("PY", "socks5"),
+    ("RS", "socks5"),
+    ("SV", "http"),
+    ("SV", "socks4"),
+    ("SV", "socks5"),
+    ("UY", "http"),
+})
+
 def build_extra_api_tasks() -> list[tuple[str, str]]:
     tasks: list[tuple[str, str]] = []
     # ProxyScrape v4 global (single call covers all countries without 429 rate-limiting)
@@ -324,17 +355,19 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
         ("http", "https://www.sslproxies.org/"),
         ("http", "https://www.us-proxy.org/"),
         ("socks4", "https://www.socks-proxy.net/"),
-        ("http", "https://www.proxy-list.download/api/v1/get?type=http"),
         ("http", "https://www.proxy-list.download/api/v1/get?type=https"),
         ("socks4", "https://www.proxy-list.download/api/v1/get?type=socks4"),
-        ("socks5", "https://www.proxy-list.download/api/v1/get?type=socks5"),
     ):
         tasks.append((proto, url))
     # VMHeaven + Proxifly country directories (GitHub raw — no API rate-limit)
     for cc in SHARD_COUNTRIES:
-        for proto in ("http", "socks5", "socks4"):
-            tasks.append((proto, f"https://raw.githubusercontent.com/vmheaven/VMHeaven.io-Free-Proxy-List/refs/heads/main/Country/{cc}/{proto}.txt"))
+        # Only probe previously-verified active VMHeaven shards (others return empty 0-line files).
+        # Proxifly stays enabled across all SHARD_COUNTRIES.
         tasks.append(("mixed", f"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/{cc}/data.txt"))
+        for proto in ("http", "socks5", "socks4"):
+            if (cc, proto) in _VMHEAVEN_EMPTY_SHARDS:
+                continue
+            tasks.append((proto, f"https://raw.githubusercontent.com/vmheaven/VMHeaven.io-Free-Proxy-List/refs/heads/main/Country/{cc}/{proto}.txt"))
     # HProxy expanded non-ID country shards (capped safely vs API limits)
     for cc in TOP_24_COUNTRIES:
         tasks.append(("mixed", f"https://hproxy.com/api/proxy-list?format=txt&country={cc}&limit=5000"))
