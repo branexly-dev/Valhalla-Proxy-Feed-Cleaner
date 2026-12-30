@@ -80,10 +80,17 @@ _PROTO_PRIO = {"socks5": 3, "socks4": 2, "http": 1}
 def _http_get_bytes(url: str, timeout: float = 12.0, max_bytes: int = 16 * 1024 * 1024) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": USER_AGENT, "Accept": "*/*", "Connection": "close"},
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "gzip", "Connection": "close"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(max_bytes)
+        data = resp.read(max_bytes)
+        enc = str(resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc:
+            try:
+                data = gzip.decompress(data)
+            except Exception:
+                pass
+        return data
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
@@ -257,10 +264,13 @@ def parse_feeds_file(path: Path) -> list[tuple[str, str]]:
     return out
 
 
+_HTML_ROW_RE = re.compile(r"<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</td>\s*<td[^>]*>\s*(\d{2,5})\s*</td>(.*?)</tr>", re.I | re.S)
+
+
 def _extract_json_or_text_lines(raw_bytes: bytes, url: str) -> list[str]:
     text = raw_bytes.decode("utf-8", errors="ignore")
     stripped = text.lstrip()
-    if stripped.startswith(("{", "[")) and (url.endswith(".json") or "api" in url.lower()):
+    if stripped.startswith(("{", "[")):
         try:
             obj = json.loads(stripped)
             lines: list[str] = []
@@ -276,26 +286,53 @@ def _extract_json_or_text_lines(raw_bytes: bytes, url: str) -> list[str]:
                 if isinstance(row, str):
                     lines.append(row)
                 elif isinstance(row, dict):
+                    if row.get("alive") is False:
+                        continue
                     p_str = str(row.get("proxy") or "").strip()
                     if "://" in p_str:
+                        if p_str.lower().startswith("https://"):
+                            p_str = "http://" + p_str.split("://", 1)[1]
                         lines.append(p_str)
                         continue
                     ip = str(row.get("ip") or row.get("host") or "").strip()
                     port = row.get("port")
                     addr = str(row.get("addr") or "").strip()
-                    protos = row.get("protocols")
-                    proto = (protos[0] if isinstance(protos, list) and protos else row.get("protocol") or "http")
-                    proto = str(proto).lower()
-                    if proto == "https":
-                        proto = "http"
-                    if ip and port:
-                        lines.append(f"{proto}://{ip}:{port}")
-                    elif addr and ":" in addr:
-                        lines.append(f"{proto}://{addr}")
+                    if "://" in addr:
+                        if addr.lower().startswith("https://"):
+                            addr = "http://" + addr.split("://", 1)[1]
+                        lines.append(addr)
+                        continue
+                    raw_protos = row.get("protocols")
+                    proto_list = raw_protos if (isinstance(raw_protos, list) and raw_protos) else [row.get("protocol") or "http"]
+                    seen_pr: set[str] = set()
+                    for pr_raw in proto_list:
+                        proto = str(pr_raw).lower().strip()
+                        if proto == "https":
+                            proto = "http"
+                        if proto not in ("http", "socks4", "socks5") or proto in seen_pr:
+                            continue
+                        seen_pr.add(proto)
+                        if ip and port:
+                            lines.append(f"{proto}://{ip}:{port}")
+                        elif addr and ":" in addr:
+                            lines.append(f"{proto}://{addr}")
             if lines:
                 return lines
         except Exception:
             pass
+    # Parse HTML proxy tables (`<tr><td>IP</td><td>PORT</td>...</tr>`)
+    if "<td" in stripped[:20000].lower() or "<tr" in stripped[:20000].lower():
+        html_lines: list[str] = []
+        is_socks_site = "socks-proxy.net" in url.lower()
+        for m in _HTML_ROW_RE.finditer(text):
+            ip_h, port_h, tail_h = m.group(1), m.group(2), m.group(3).lower()
+            if is_socks_site:
+                pr_h = "socks5" if "socks5" in tail_h else ("socks4" if "socks4" in tail_h else "socks5")
+                html_lines.append(f"{pr_h}://{ip_h}:{port_h}")
+            else:
+                html_lines.append(f"http://{ip_h}:{port_h}")
+        if html_lines:
+            return html_lines
     return text.splitlines()
 
 
@@ -354,7 +391,7 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
         ("http", "https://free-proxy-list.net/"),
         ("http", "https://www.sslproxies.org/"),
         ("http", "https://www.us-proxy.org/"),
-        ("socks4", "https://www.socks-proxy.net/"),
+        ("mixed", "https://www.socks-proxy.net/"),
         ("http", "https://www.proxy-list.download/api/v1/get?type=https"),
         ("socks4", "https://www.proxy-list.download/api/v1/get?type=socks4"),
     ):
@@ -383,7 +420,9 @@ def fetch_geonode_polite(max_pages: int = 40) -> tuple[int, int, list[tuple[str,
     ok_p = 0
     fail_p = 0
     rows: list[tuple[str, int, int, str, bool]] = []
-    for page in range(1, max(1, int(max_pages)) + 1):
+    page = 1
+    retries_429 = 0
+    while page <= max(1, int(max_pages)):
         url = f"https://proxylist.geonode.com/api/proxy-list?limit=500&page={page}&sort_by=lastChecked&sort_type=desc"
         try:
             raw = _http_get_bytes(url, timeout=12.0, max_bytes=8 * 1024 * 1024)
@@ -395,11 +434,18 @@ def fetch_geonode_polite(max_pages: int = 40) -> tuple[int, int, list[tuple[str,
                 r = normalize_line(ln, default_proto="mixed")
                 if r is not None:
                     rows.append(r)
-            _t_gn.sleep(0.22)
+            page += 1
+            retries_429 = 0
+            _t_gn.sleep(0.25)
         except Exception as exc:
             if "429" in str(exc):
+                if retries_429 < 1:
+                    retries_429 += 1
+                    _t_gn.sleep(2.0)
+                    continue
                 break
             fail_p += 1
+            page += 1
             if fail_p >= 3:
                 break
     return ok_p, fail_p, rows
@@ -527,8 +573,12 @@ def main() -> int:
                 dedup[k] = (rank[1], rank[0], proto, ip)
         print(f"[geonode] polite 40p fetch: ok={gn_ok} fail={gn_fail} rows={len(gn_rows):,}", flush=True)
 
+    if not args.skip_cidrs and cidr_sources_ok == 0:
+        print("[cidr] ERROR: 0 cloud CIDR feeds loaded; aborting publish to protect Watch from DC flood", flush=True)
+        return 1
+
     # Fresh-first delta ordering: newly discovered entries go straight to the top
-    # (interleaved by /16 so one block never dominates), followed by returning entries.
+    # (interleaved by /16), AND old_items are ALSO /16-interleaved so low /8s never starve LATAM/APAC!
     if prev_keys:
         new_items: list[tuple[int, int, str, str]] = []
         old_items: list[tuple[int, int, str, str]] = []
@@ -537,16 +587,13 @@ def main() -> int:
                 new_items.append((ip_int, port, proto, ip_s))
             else:
                 old_items.append((ip_int, port, proto, ip_s))
-        ordered_lines = _interleave_by_slash16(new_items) + [
-            f"{proto}://{ip_s}:{port}"
-            for (_ip_int, port, proto, ip_s) in sorted(old_items)
-        ]
+        ordered_lines = _interleave_by_slash16(new_items) + _interleave_by_slash16(old_items)
         new_since_last = len(new_items)
     else:
-        ordered_lines = [
-            f"{proto}://{ip}:{port}"
-            for (_ip_int, port), (_p, _e, proto, ip) in sorted(dedup.items())
-        ]
+        ordered_lines = _interleave_by_slash16([
+            (ip_int, port, proto, ip)
+            for (ip_int, port), (_p, _e, proto, ip) in dedup.items()
+        ])
         new_since_last = len(ordered_lines)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -565,7 +612,7 @@ def main() -> int:
         "admin_port_dropped": admin_port_dropped,
         "cloud_dc_dropped": dc_dropped,
         "cloud_cidr_sources_ok": cidr_sources_ok,
-        "sources_total": len(tasks),
+        "sources_total": len(tasks) + (0 if (args.skip_extra_apis or args.limit_feeds != 0) else 40),
         "sources_ok": sources_ok,
         "sources_failed": sources_failed,
         "bundle_bytes_gz": bundle_path.stat().st_size,

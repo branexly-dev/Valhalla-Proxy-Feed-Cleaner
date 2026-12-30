@@ -130,7 +130,15 @@ def _build_disjoint_intervals(raw: list[tuple[int, int, Any]]) -> tuple[list[int
                 if nxt_e < cur_e:
                     stack.append((nxt_e + 1, cur_e, cur_p))
                     cur_s, cur_e, cur_p = nxt_s, nxt_e, nxt_p
+                elif nxt_e == cur_e:
+                    cur_s, cur_e, cur_p = nxt_s, nxt_e, nxt_p
                 else:
+                    # Trim/drop shadowed outer tails on stack so bisect_right stays strictly sorted & disjoint
+                    while stack and stack[-1][0] <= nxt_e:
+                        ss, se, sp = stack.pop()
+                        if se > nxt_e:
+                            stack.append((nxt_e + 1, se, sp))
+                            break
                     cur_s, cur_e, cur_p = nxt_s, nxt_e, nxt_p
                 break
 
@@ -375,15 +383,26 @@ def main() -> int:
                     eyeball_asns.add(asn_v)
 
     banned_asns: set[int] = set(x4b_banned_asns)
-    if fetched.get("bad_asn_list"):
+    if fetched.get("bad_asn_list") and eyeball_asns:
         for row in csv.reader(fetched["bad_asn_list"].decode("utf-8", errors="ignore").splitlines()):
             if not row or not row[0]:
                 continue
-            m = re.search(r"(\d+)", row[0])
+            cell = row[0].strip()
+            if cell.startswith("#"):
+                continue
+            m = re.fullmatch(r"(?:AS)?(\d+)", cell, re.IGNORECASE)
             if m:
                 asn_v = int(m.group(1))
-                if asn_v not in eyeball_asns:
+                if asn_v > 0 and asn_v not in eyeball_asns:
                     banned_asns.add(asn_v)
+
+    # Fail closed if core authoritative tables returned empty (never overwrite good ipdb-latest release!)
+    if len(asn_s) < 10_000 or len(eyeball_asns) < 1_000 or len(peeringdb_map) < 1_000:
+        print(
+            f"[ipdb] ERROR: incomplete critical feed(s): asn={len(asn_s)} eyeball={len(eyeball_asns)} pdb={len(peeringdb_map)}; aborting publish",
+            flush=True,
+        )
+        return 1
 
     now_dt = datetime.now(timezone.utc)
     doc = {
