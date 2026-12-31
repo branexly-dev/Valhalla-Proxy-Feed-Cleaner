@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: public-feed-clean
+  group: valhalla-release-publish
   cancel-in-progress: false
 
 jobs:
@@ -45,11 +45,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          retry_gh() {
+            local attempt=1
+            local max=3
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max" ]; then
+                return 1
+              fi
+              echo "gh release command failed (attempt $attempt/$max); retrying in $((attempt * 5))s..." >&2
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json --clobber
-            gh release edit latest --title "Latest Candidate Bundle" --notes-file dist/manifest.json
+            retry_gh gh release upload latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json --clobber
+            retry_gh gh release edit latest --title "Latest Candidate Bundle" --notes-file dist/manifest.json
           else
-            gh release create latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json \
+            retry_gh gh release create latest dist/candidates.txt.gz dist/manifest.json dist/source_stats.json \
               --title "Latest Candidate Bundle" \
               --notes-file dist/manifest.json
           fi

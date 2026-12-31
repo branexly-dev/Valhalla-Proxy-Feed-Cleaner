@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: ipdb-snapshot
-  cancel-in-progress: true
+  group: valhalla-release-publish
+  cancel-in-progress: false
 
 jobs:
   compile-ipdb:
@@ -33,11 +33,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          retry_gh() {
+            local attempt=1
+            local max=3
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max" ]; then
+                return 1
+              fi
+              echo "gh release command failed (attempt $attempt/$max); retrying in $((attempt * 5))s..." >&2
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
           if gh release view ipdb-latest >/dev/null 2>&1; then
-            gh release upload ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json --clobber
-            gh release edit ipdb-latest --notes-file dist_ipdb/ipdb_manifest.json
+            retry_gh gh release upload ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json --clobber
+            retry_gh gh release edit ipdb-latest --notes-file dist_ipdb/ipdb_manifest.json
           else
-            gh release create ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json \
+            retry_gh gh release create ipdb-latest dist_ipdb/ip_prefixes_v1.json.gz dist_ipdb/ipdb_manifest.json \
               --title "Latest Pre-Compiled Public IP/ASN Prefix Snapshot" \
               --notes-file dist_ipdb/ipdb_manifest.json
           fi
