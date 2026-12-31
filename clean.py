@@ -265,6 +265,9 @@ def parse_feeds_file(path: Path) -> list[tuple[str, str]]:
 
 
 _HTML_ROW_RE = re.compile(r"<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</td>\s*<td[^>]*>\s*(\d{2,5})\s*</td>(.*?)</tr>", re.I | re.S)
+_PROXYDB_HREF_RE = re.compile(r'href="/(\d{1,3}(?:\.\d{1,3}){3})/(\d{2,5})#(socks5|socks4|https|http)"', re.I)
+_ADV_ROW_RE = re.compile(r'data-pt="([^"]+)"[^>]*data-copy="(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})"', re.I)
+_HIDEMY_PROTO_RE = re.compile(r"<td[^>]*>\s*(HTTP|HTTPS|SOCKS4|SOCKS5)\s*</td>", re.I)
 
 
 def _extract_json_or_text_lines(raw_bytes: bytes, url: str) -> list[str]:
@@ -320,14 +323,42 @@ def _extract_json_or_text_lines(raw_bytes: bytes, url: str) -> list[str]:
                 return lines
         except Exception:
             pass
+    # Parse high-yield HTML proxy directories cleanly (zero decoy hidden port 12)
+    url_l = url.lower()
+    if "proxydb.net" in url_l:
+        pdb_lines = [
+            f"{('http' if pr_r.lower() == 'https' else pr_r.lower())}://{ip_r}:{pt_r}"
+            for ip_r, pt_r, pr_r in _PROXYDB_HREF_RE.findall(text)
+        ]
+        if pdb_lines:
+            return pdb_lines
+    if "advanced.name" in url_l:
+        adv_lines: list[str] = []
+        for pt_raw, pair in _ADV_ROW_RE.findall(text):
+            pt_l = pt_raw.lower()
+            pr_a = "socks5" if "socks5" in pt_l else ("socks4" if "socks4" in pt_l else "http")
+            adv_lines.append(f"{pr_a}://{pair}")
+        if adv_lines:
+            return adv_lines
+    if "my-proxy.com" in url_l:
+        pr_mp = "socks5" if "socks-5" in url_l else ("socks4" if "socks-4" in url_l else "http")
+        mp_lines = [f"{pr_mp}://{ip_m}:{pt_m}" for ip_m, pt_m in _IP_PORT_RE.findall(text) if pt_m.isdigit() and int(pt_m) >= 80]
+        if mp_lines:
+            return mp_lines
     # Parse HTML proxy tables (`<tr><td>IP</td><td>PORT</td>...</tr>`)
     if "<td" in stripped[:20000].lower() or "<tr" in stripped[:20000].lower():
         html_lines: list[str] = []
-        is_socks_site = "socks-proxy.net" in url.lower()
+        is_socks_site = "socks-proxy.net" in url_l
+        is_hidemy = "hidemy.name" in url_l
         for m in _HTML_ROW_RE.finditer(text):
-            ip_h, port_h, tail_h = m.group(1), m.group(2), m.group(3).lower()
-            if is_socks_site:
-                pr_h = "socks5" if "socks5" in tail_h else ("socks4" if "socks4" in tail_h else "socks5")
+            ip_h, port_h, tail_h = m.group(1), m.group(2), m.group(3)
+            if is_hidemy:
+                pm = _HIDEMY_PROTO_RE.search(tail_h)
+                pr_h = pm.group(1).lower() if pm else "http"
+                html_lines.append(f"{('http' if pr_h == 'https' else pr_h)}://{ip_h}:{port_h}")
+            elif is_socks_site:
+                tl = tail_h.lower()
+                pr_h = "socks5" if "socks5" in tl else ("socks4" if "socks4" in tl else "socks5")
                 html_lines.append(f"{pr_h}://{ip_h}:{port_h}")
             else:
                 html_lines.append(f"http://{ip_h}:{port_h}")
@@ -394,6 +425,16 @@ def build_extra_api_tasks() -> list[tuple[str, str]]:
         ("mixed", "https://www.socks-proxy.net/"),
         ("http", "https://www.proxy-list.download/api/v1/get?type=https"),
         ("socks4", "https://www.proxy-list.download/api/v1/get?type=socks4"),
+        ("socks5", "https://www.proxy-list.download/api/v1/get?type=socks5"),
+        ("mixed", "https://proxydb.net/?protocol=socks5"),
+        ("mixed", "https://proxydb.net/?protocol=http"),
+        ("mixed", "https://advanced.name/freeproxy"),
+        ("mixed", "https://hidemy.name/en/proxy-list/"),
+        ("socks5", "https://www.my-proxy.com/free-socks-5-proxy.html"),
+        ("socks4", "https://www.my-proxy.com/free-socks-4-proxy.html"),
+        ("http", "https://www.my-proxy.com/free-proxy-list.html"),
+        ("http", "https://www.my-proxy.com/free-proxy-list-2.html"),
+        ("http", "https://www.89ip.cn/tqdl.html?num=100"),
     ):
         tasks.append((proto, url))
     # VMHeaven + Proxifly country directories (GitHub raw — no API rate-limit)
